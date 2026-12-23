@@ -57,6 +57,8 @@ final class CustomDataLoader: DataLoading, @unchecked Sendable {
             }
         } catch {
             debugPrint("Error loading image URL:", url, error)
+            completion(error)
+            return task
         }
 
         return Self.defaultDataLoader.loadData(

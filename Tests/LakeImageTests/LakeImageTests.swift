@@ -152,4 +152,66 @@ final class LakeImageTests: XCTestCase {
         )
     }
 #endif
+
+    func testCustomDataLoaderCompletesWithInterceptorErrorWithoutReceivingData() {
+        let expectedError = NSError(domain: "ReaderImageTestError", code: 42, userInfo: nil)
+        let loader = CustomDataLoader { _ in
+            throw expectedError
+        }
+        let receivedData = XCTestExpectation(description: "didReceiveData should not be called")
+        receivedData.isInverted = true
+        let completed = XCTestExpectation(description: "completion called with interceptor error")
+        let lock = NSLock()
+        var capturedError: Error?
+
+        _ = loader.loadData(
+            with: URLRequest(url: URL(string: "reader-file://book/missing.png")!),
+            didReceiveData: { _, _ in
+                receivedData.fulfill()
+            },
+            completion: { error in
+                lock.lock()
+                capturedError = error
+                lock.unlock()
+                completed.fulfill()
+            }
+        )
+
+        wait(for: [completed, receivedData], timeout: 1.0)
+        let nsError = capturedError as NSError?
+        XCTAssertEqual(nsError?.domain, expectedError.domain)
+        XCTAssertEqual(nsError?.code, expectedError.code)
+    }
+
+    func testCustomDataLoaderDeliversInterceptorDataAndCompletesNil() {
+        let expectedData = Data([0x89, 0x50, 0x4E, 0x47])
+        let loader = CustomDataLoader { _ in
+            expectedData
+        }
+        let received = XCTestExpectation(description: "didReceiveData called with interceptor bytes")
+        let completed = XCTestExpectation(description: "completion called with nil")
+        let lock = NSLock()
+        var capturedData: Data?
+        var capturedError: Error?
+
+        _ = loader.loadData(
+            with: URLRequest(url: URL(string: "reader-file://book/cover.png")!),
+            didReceiveData: { data, _ in
+                lock.lock()
+                capturedData = data
+                lock.unlock()
+                received.fulfill()
+            },
+            completion: { error in
+                lock.lock()
+                capturedError = error
+                lock.unlock()
+                completed.fulfill()
+            }
+        )
+
+        wait(for: [received, completed], timeout: 1.0)
+        XCTAssertEqual(capturedData, expectedData)
+        XCTAssertNil(capturedError)
+    }
 }
