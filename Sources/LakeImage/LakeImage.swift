@@ -69,15 +69,46 @@ final class CustomDataLoader: DataLoading, @unchecked Sendable {
     }
 }
 
+private final class LocalResourceCacheDelegate: ImagePipeline.Delegate {
+    private let isLocalResource: @Sendable (URL) -> Bool
+
+    init(isLocalResource: @escaping @Sendable (URL) -> Bool) {
+        self.isLocalResource = isLocalResource
+    }
+
+    func dataCache(for request: ImageRequest, pipeline: ImagePipeline) -> (any DataCaching)? {
+        if let url = request.url, isLocalResource(url) {
+            return nil
+        }
+        return pipeline.configuration.dataCache
+    }
+}
+
 public class CustomImageProvider {
     private static let sharedDataCache: (any DataCaching)? = try? DataCache(name: "com.github.kean.Nuke.DataCache")
 
     let imagePipeline: ImagePipeline
     
-    public init(interceptor: (@Sendable (URL) throws -> Data?)? = nil) {
+    public convenience init(interceptor: (@Sendable (URL) throws -> Data?)? = nil) {
+        self.init(interceptor: interceptor, dataCache: Self.sharedDataCache)
+    }
+
+    public convenience init(
+        isLocalResource: @escaping @Sendable (URL) -> Bool,
+        interceptor: @escaping @Sendable (URL) throws -> Data?
+    ) {
+        self.init(interceptor: interceptor, dataCache: Self.sharedDataCache, isLocalResource: isLocalResource)
+    }
+
+    init(
+        interceptor: (@Sendable (URL) throws -> Data?)?,
+        dataCache: (any DataCaching)?,
+        isLocalResource: (@Sendable (URL) -> Bool)? = nil
+    ) {
         var config = ImagePipeline.Configuration(dataLoader: CustomDataLoader(interceptor: interceptor))
-        config.dataCache = Self.sharedDataCache
-        imagePipeline = ImagePipeline(configuration: config)
+        config.dataCache = dataCache
+        let delegate = isLocalResource.map { LocalResourceCacheDelegate(isLocalResource: $0) }
+        imagePipeline = ImagePipeline(configuration: config, delegate: delegate)
     }
     
     static let defaultProvider = CustomImageProvider()

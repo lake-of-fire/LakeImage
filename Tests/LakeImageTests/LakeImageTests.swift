@@ -6,6 +6,31 @@ import AppKit
 #endif
 
 final class LakeImageTests: XCTestCase {
+    func testLocalImageResourcesSkipDiskCacheWhileRemoteResourcesAreCached() async throws {
+        let cacheDirectory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let diskCache = try DataCache(path: cacheDirectory)
+        defer { try? FileManager.default.removeItem(at: cacheDirectory) }
+
+        let sourceData = Data([0x89, 0x50, 0x4E, 0x47])
+        let provider = CustomImageProvider(
+            interceptor: { _ in sourceData },
+            dataCache: diskCache,
+            isLocalResource: { $0.scheme == "reader-file" && $0.host == "file" }
+        )
+        let pipeline = provider.imagePipeline
+        let local = ImageRequest(url: URL(string: "reader-file://file/book.epub?subpath=cover.png")!)
+        let remote = ImageRequest(url: URL(string: "https://example.com/cover.png")!)
+
+        let (localData, _) = try await pipeline.data(for: local)
+        let (remoteData, _) = try await pipeline.data(for: remote)
+        diskCache.flush()
+
+        XCTAssertEqual(localData, sourceData)
+        XCTAssertEqual(remoteData, sourceData)
+        XCTAssertFalse(diskCache.containsData(for: pipeline.cache.makeDataCacheKey(for: local)))
+        XCTAssertEqual(diskCache.cachedData(for: pipeline.cache.makeDataCacheKey(for: remote)), sourceData)
+    }
+
     func testThumbnailRequestIsOptInAndSizeSpecific() {
         let url = URL(string: "https://example.com/cover.jpg")!
         let original = makeLakeImageRequest(
