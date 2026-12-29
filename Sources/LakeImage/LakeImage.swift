@@ -21,12 +21,77 @@ import NukeUI
 //    return r
 //}
 
-fileprivate final class LoadTask: Nuke.Cancellable {
-    func cancel() {}
+fileprivate final class LoadTask: Nuke.Cancellable, @unchecked Sendable {
+    private let lock = NSLock()
+    private var isCancelled = false
+    private var isFinished = false
+    private var underlyingTask: (any Cancellable)?
+    private var completion: (@Sendable (Error?) -> Void)?
+
+    init(completion: @escaping @Sendable (Error?) -> Void) {
+        self.completion = completion
+    }
+
+    var cancelled: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return isCancelled
+    }
+
+    func complete(_ error: Error?) {
+        lock.lock()
+        guard !isFinished else {
+            lock.unlock()
+            return
+        }
+        isFinished = true
+        underlyingTask = nil
+        let callback = completion
+        completion = nil
+        lock.unlock()
+        callback?(error)
+    }
+
+    func attach(_ task: any Cancellable) {
+        lock.lock()
+        if isCancelled || isFinished {
+            lock.unlock()
+            task.cancel()
+            return
+        }
+        underlyingTask = task
+        lock.unlock()
+    }
+
+    func cancel() {
+        lock.lock()
+        if isCancelled || isFinished {
+            lock.unlock()
+            return
+        }
+        isCancelled = true
+        isFinished = true
+        let underlying = underlyingTask
+        underlyingTask = nil
+        let callback = completion
+        completion = nil
+        lock.unlock()
+        underlying?.cancel()
+        callback?(CancellationError())
+    }
 }
 
 final class CustomDataLoader: DataLoading, @unchecked Sendable {
-    private static let defaultDataLoader: any DataLoading = DataLoader()
+    static let defaultDataLoader: any DataLoading = {
+        let configuration = URLSessionConfiguration.default
+        configuration.urlCache = nil
+        return DataLoader(configuration: configuration)
+    }()
+    private static let interceptorQueue = DispatchQueue(
+        label: "LakeImage.CustomDataLoader",
+        qos: .userInitiated,
+        attributes: .concurrent
+    )
     private let interceptor: (@Sendable (URL) throws -> Data?)?
     
     init(interceptor: (@Sendable (URL) throws -> Data?)? = nil) {
@@ -38,34 +103,52 @@ final class CustomDataLoader: DataLoading, @unchecked Sendable {
         didReceiveData: @escaping @Sendable (Data, URLResponse) -> Void,
         completion: @escaping @Sendable (Error?) -> Void
     ) -> any Cancellable {
-        let task = LoadTask()
+        let task = LoadTask(completion: completion)
 
         guard let url = request.url else {
-            completion(NSError(domain: "CustomDataLoader", code: 0, userInfo: nil))
+            task.complete(NSError(domain: "CustomDataLoader", code: 0, userInfo: nil))
             return task
         }
 
-        do {
-            if let data = try interceptor?(url) {
-                if let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil) {
-                    didReceiveData(data, response)
-                    completion(nil)
-                } else {
-                    completion(NSError(domain: "CustomDataLoader", code: 0, userInfo: nil))
+        guard let interceptor else {
+            return Self.defaultDataLoader.loadData(
+                with: request,
+                didReceiveData: didReceiveData,
+                completion: completion
+            )
+        }
+
+        Self.interceptorQueue.async {
+            guard !task.cancelled else { return }
+            do {
+                if let data = try interceptor(url) {
+                    guard !task.cancelled else { return }
+                    if let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil) {
+                        didReceiveData(data, response)
+                        task.complete(nil)
+                    } else {
+                        task.complete(NSError(domain: "CustomDataLoader", code: 0, userInfo: nil))
+                    }
+                    return
                 }
-                return task
+            } catch {
+                debugPrint("Error loading image URL:", url, error)
+                task.complete(error)
+                return
             }
-        } catch {
-            debugPrint("Error loading image URL:", url, error)
-            completion(error)
-            return task
+
+            guard !task.cancelled else { return }
+            let fallback = Self.defaultDataLoader.loadData(
+                with: request,
+                didReceiveData: didReceiveData,
+                completion: { error in
+                    task.complete(error)
+                }
+            )
+            task.attach(fallback)
         }
 
-        return Self.defaultDataLoader.loadData(
-            with: request,
-            didReceiveData: didReceiveData,
-            completion: completion
-        )
+        return task
     }
 }
 
