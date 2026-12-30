@@ -25,6 +25,7 @@ fileprivate final class LoadTask: Nuke.Cancellable, @unchecked Sendable {
     private let lock = NSLock()
     private var isCancelled = false
     private var isFinished = false
+    private var inFlightDeliveries = 0
     private var underlyingTask: (any Cancellable)?
     private var completion: (@Sendable (Error?) -> Void)?
 
@@ -38,9 +39,33 @@ fileprivate final class LoadTask: Nuke.Cancellable, @unchecked Sendable {
         return isCancelled
     }
 
+    func deliver(_ data: Data, _ response: URLResponse, via handler: (Data, URLResponse) -> Void) {
+        lock.lock()
+        guard !isCancelled && !isFinished else {
+            lock.unlock()
+            return
+        }
+        inFlightDeliveries += 1
+        lock.unlock()
+
+        handler(data, response)
+
+        var deferredCompletion: (@Sendable (Error?) -> Void)?
+        lock.lock()
+        inFlightDeliveries -= 1
+        if inFlightDeliveries == 0 && isCancelled && !isFinished {
+            isFinished = true
+            underlyingTask = nil
+            deferredCompletion = completion
+            completion = nil
+        }
+        lock.unlock()
+        deferredCompletion?(CancellationError())
+    }
+
     func complete(_ error: Error?) {
         lock.lock()
-        guard !isFinished else {
+        guard !isFinished && !isCancelled else {
             lock.unlock()
             return
         }
@@ -54,9 +79,13 @@ fileprivate final class LoadTask: Nuke.Cancellable, @unchecked Sendable {
 
     func attach(_ task: any Cancellable) {
         lock.lock()
-        if isCancelled || isFinished {
+        if isCancelled {
             lock.unlock()
             task.cancel()
+            return
+        }
+        if isFinished {
+            lock.unlock()
             return
         }
         underlyingTask = task
@@ -70,11 +99,16 @@ fileprivate final class LoadTask: Nuke.Cancellable, @unchecked Sendable {
             return
         }
         isCancelled = true
-        isFinished = true
         let underlying = underlyingTask
         underlyingTask = nil
-        let callback = completion
-        completion = nil
+        let callback: (@Sendable (Error?) -> Void)?
+        if inFlightDeliveries == 0 {
+            isFinished = true
+            callback = completion
+            completion = nil
+        } else {
+            callback = nil
+        }
         lock.unlock()
         underlying?.cancel()
         callback?(CancellationError())
@@ -93,11 +127,16 @@ final class CustomDataLoader: DataLoading, @unchecked Sendable {
         attributes: .concurrent
     )
     private let interceptor: (@Sendable (URL) throws -> Data?)?
-    
-    init(interceptor: (@Sendable (URL) throws -> Data?)? = nil) {
+    private let fallbackDataLoader: any DataLoading
+
+    init(
+        interceptor: (@Sendable (URL) throws -> Data?)? = nil,
+        fallbackDataLoader: any DataLoading = CustomDataLoader.defaultDataLoader
+    ) {
         self.interceptor = interceptor
+        self.fallbackDataLoader = fallbackDataLoader
     }
-    
+
     func loadData(
         with request: URLRequest,
         didReceiveData: @escaping @Sendable (Data, URLResponse) -> Void,
@@ -111,11 +150,17 @@ final class CustomDataLoader: DataLoading, @unchecked Sendable {
         }
 
         guard let interceptor else {
-            return Self.defaultDataLoader.loadData(
+            let fallback = fallbackDataLoader.loadData(
                 with: request,
-                didReceiveData: didReceiveData,
-                completion: completion
+                didReceiveData: { data, response in
+                    task.deliver(data, response, via: didReceiveData)
+                },
+                completion: { error in
+                    task.complete(error)
+                }
             )
+            task.attach(fallback)
+            return task
         }
 
         Self.interceptorQueue.async {
@@ -124,7 +169,7 @@ final class CustomDataLoader: DataLoading, @unchecked Sendable {
                 if let data = try interceptor(url) {
                     guard !task.cancelled else { return }
                     if let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil) {
-                        didReceiveData(data, response)
+                        task.deliver(data, response, via: didReceiveData)
                         task.complete(nil)
                     } else {
                         task.complete(NSError(domain: "CustomDataLoader", code: 0, userInfo: nil))
@@ -138,9 +183,11 @@ final class CustomDataLoader: DataLoading, @unchecked Sendable {
             }
 
             guard !task.cancelled else { return }
-            let fallback = Self.defaultDataLoader.loadData(
+            let fallback = self.fallbackDataLoader.loadData(
                 with: request,
-                didReceiveData: didReceiveData,
+                didReceiveData: { data, response in
+                    task.deliver(data, response, via: didReceiveData)
+                },
                 completion: { error in
                     task.complete(error)
                 }
@@ -197,8 +244,55 @@ public class CustomImageProvider {
     static let defaultProvider = CustomImageProvider()
 }
 
+private final class LockedInterceptorBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var closure: (@Sendable (URL) throws -> Data?)?
+
+    func update(_ closure: @escaping @Sendable (URL) throws -> Data?) {
+        lock.lock()
+        self.closure = closure
+        lock.unlock()
+    }
+
+    func call(_ url: URL) throws -> Data? {
+        lock.lock()
+        let active = closure
+        lock.unlock()
+        return try active?(url)
+    }
+}
+
+final class ClosureImageProviderBox: ObservableObject, @unchecked Sendable {
+    private let lock = NSLock()
+    private let interceptorBox = LockedInterceptorBox()
+    private var cachedProvider: CustomImageProvider?
+
+    func provider(updating closure: @escaping @Sendable (URL) throws -> Data?) -> CustomImageProvider {
+        interceptorBox.update(closure)
+        lock.lock()
+        defer { lock.unlock() }
+        if let cachedProvider {
+            return cachedProvider
+        }
+        let box = interceptorBox
+        let provider = CustomImageProvider(interceptor: { url in
+            try box.call(url)
+        })
+        cachedProvider = provider
+        return provider
+    }
+}
+
+struct LakeImageReloadIdentity: Hashable {
+    let pipelineID: ObjectIdentifier
+    let thumbnailPixelWidth: CGFloat?
+    let thumbnailPixelHeight: CGFloat?
+    let thumbnailContentMode: ImageProcessingOptions.ContentMode?
+}
+
 public struct LakeImage: View {
     @Environment(\.displayScale) private var displayScale
+    @StateObject private var closureProviderBox = ClosureImageProviderBox()
 
     let url: URL
     let contentMode: ContentMode
@@ -209,7 +303,8 @@ public struct LakeImage: View {
     let minHeight: CGFloat?
     let maxHeight: CGFloat?
     let cornerRadius: CGFloat?
-    let imageProvider: CustomImageProvider
+    private let explicitImageProvider: CustomImageProvider?
+    private let interceptorClosure: (@Sendable (URL) throws -> Data?)?
 
     private var imageRequest: ImageRequest {
         makeLakeImageRequest(
@@ -219,8 +314,17 @@ public struct LakeImage: View {
             displayScale: displayScale
         )
     }
-    
+
     public var body: some View {
+        let activeProvider = explicitImageProvider
+            ?? interceptorClosure.map { closureProviderBox.provider(updating: $0) }
+            ?? CustomImageProvider.defaultProvider
+        let reloadIdentity = makeLakeImageReloadIdentity(
+            pipeline: activeProvider.imagePipeline,
+            contentMode: contentMode,
+            thumbnailSize: thumbnailSize,
+            displayScale: displayScale
+        )
         LazyImage(request: imageRequest) { state in
             if let image = state.image {
                 image
@@ -231,12 +335,10 @@ public struct LakeImage: View {
             } else {
                 if state.error != nil {
                     Color.clear
-                    //                Color.gray // Indicates an error
                 } else {
                     Color.gray
                         .opacity(0.7)
                         .frame(minHeight: minHeight)
-                    //                    .brightness(0.1)
                 }
             }
         }
@@ -244,10 +346,11 @@ public struct LakeImage: View {
         // Keep reader/UI images at normal priority so they do not preempt content load.
         .priority(.normal)
         .onDisappear(.cancel)
-        .pipeline(imageProvider.imagePipeline)
+        .pipeline(activeProvider.imagePipeline)
+        .id(reloadIdentity)
         .frame(maxWidth: maxWidth, maxHeight: maxHeight)
     }
-    
+
     public init(
         _ url: URL,
         contentMode: ContentMode = .fill,
@@ -267,9 +370,11 @@ public struct LakeImage: View {
         self.maxHeight = maxHeight
         self.cornerRadius = cornerRadius
         if let imageProvider {
-            self.imageProvider = CustomImageProvider(interceptor: imageProvider)
+            self.explicitImageProvider = nil
+            self.interceptorClosure = imageProvider
         } else {
-            self.imageProvider = CustomImageProvider.defaultProvider
+            self.explicitImageProvider = CustomImageProvider.defaultProvider
+            self.interceptorClosure = nil
         }
     }
 
@@ -291,17 +396,16 @@ public struct LakeImage: View {
         self.minHeight = minHeight
         self.maxHeight = maxHeight
         self.cornerRadius = cornerRadius
-        self.imageProvider = imageProvider
+        self.explicitImageProvider = imageProvider
+        self.interceptorClosure = nil
     }
 }
 
-func makeLakeImageRequest(
-    url: URL,
+private func resolvedLakeImageThumbnailSpec(
     contentMode: ContentMode,
     thumbnailSize: CGSize?,
     displayScale: CGFloat
-) -> ImageRequest {
-    var request = ImageRequest(url: url)
+) -> (pixelSize: CGSize, contentMode: ImageProcessingOptions.ContentMode)? {
     guard let thumbnailSize,
           thumbnailSize.width.isFinite,
           thumbnailSize.height.isFinite,
@@ -309,7 +413,7 @@ func makeLakeImageRequest(
           thumbnailSize.height > 0,
           displayScale.isFinite,
           displayScale > 0 else {
-        return request
+        return nil
     }
 
     let thumbnailContentMode: ImageProcessingOptions.ContentMode
@@ -327,12 +431,55 @@ func makeLakeImageRequest(
     )
     guard thumbnailPixelSize.width.isFinite,
           thumbnailPixelSize.height.isFinite else {
+        return nil
+    }
+    return (thumbnailPixelSize, thumbnailContentMode)
+}
+
+func makeLakeImageReloadIdentity(
+    pipeline: ImagePipeline,
+    contentMode: ContentMode,
+    thumbnailSize: CGSize?,
+    displayScale: CGFloat
+) -> LakeImageReloadIdentity {
+    guard let spec = resolvedLakeImageThumbnailSpec(
+        contentMode: contentMode,
+        thumbnailSize: thumbnailSize,
+        displayScale: displayScale
+    ) else {
+        return LakeImageReloadIdentity(
+            pipelineID: ObjectIdentifier(pipeline),
+            thumbnailPixelWidth: nil,
+            thumbnailPixelHeight: nil,
+            thumbnailContentMode: nil
+        )
+    }
+    return LakeImageReloadIdentity(
+        pipelineID: ObjectIdentifier(pipeline),
+        thumbnailPixelWidth: spec.pixelSize.width,
+        thumbnailPixelHeight: spec.pixelSize.height,
+        thumbnailContentMode: spec.contentMode
+    )
+}
+
+func makeLakeImageRequest(
+    url: URL,
+    contentMode: ContentMode,
+    thumbnailSize: CGSize?,
+    displayScale: CGFloat
+) -> ImageRequest {
+    var request = ImageRequest(url: url)
+    guard let spec = resolvedLakeImageThumbnailSpec(
+        contentMode: contentMode,
+        thumbnailSize: thumbnailSize,
+        displayScale: displayScale
+    ) else {
         return request
     }
     request.thumbnail = ImageRequest.ThumbnailOptions(
-        size: thumbnailPixelSize,
+        size: spec.pixelSize,
         unit: .pixels,
-        contentMode: thumbnailContentMode
+        contentMode: spec.contentMode
     )
     return request
 }
